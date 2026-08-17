@@ -24,6 +24,7 @@ import datetime
 import requests
 
 import config
+import snapshot
 from fetch_signals import FETCHERS
 
 NOTION_TOKEN = os.environ.get("NOTION_TOKEN")
@@ -168,6 +169,7 @@ def main():
 
     print("\n[2/3] 采集 + 计算 + 写回 ...")
     ok, fail, skip = 0, 0, 0
+    collected = {}          # 供快照用：{key: (value, progress, weight)}
     for ind in config.INDICATORS:
         name = ind["notion_name"]
         if not ind.get("enabled"):
@@ -198,6 +200,7 @@ def main():
             prog_str = f"{progress:.1f}%" if progress is not None else "—"
             status_str = config.signal_status(progress) or "—"
             print(f"  [ok]   {name}: 值={_fmt_value(value)} 进度={prog_str} 状态={status_str}")
+            collected[ind["key"]] = (value, progress, ind.get("weight", "中"))
             ok += 1
         else:
             print(f"  [fail] {name} 写回失败: {err}")
@@ -208,6 +211,11 @@ def main():
     orphans = sorted(set(rows) - {i["notion_name"] for i in config.INDICATORS})
     if orphans:
         print(f"\n  [warn] Notion 有行但 config 无条目（永不自动更新）: {'、'.join(orphans)}")
+
+    # 追加当天快照。失败不影响主流程——快照是增值功能，
+    # 不能因为它挂了就让整个 Action 变红。
+    snap_ok, snap_msg = snapshot.write_snapshot(collected)
+    print(f"\n  [snapshot] {'写入成功' if snap_ok else '跳过/失败'}: {snap_msg}")
 
     print("\n[3/3] 完成")
     print(f"  成功 {ok} | 失败 {fail} | 跳过 {skip}")

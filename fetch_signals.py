@@ -403,6 +403,73 @@ def puell_multiple():
 BGAPI_BASE = "https://api.bgeometrics.com/v1"
 
 
+# LTH-SOPR 系列缓存：端点一次返回全部历史，两个指标共用一次请求。
+# BGeometrics 免费档 8 次/小时，能省一次是一次。
+_LTH_CACHE = {"series": None}
+
+
+def _bg_series(slug, value_key):
+    """
+    拉取 BGeometrics 某指标的完整历史序列，返回按时间升序的 [(日期, 值), ...]。
+    注意分层指标字段名是驼峰（lthSopr），不等于 slug——与其他 BG 端点规律不同。
+    """
+    token = os.environ.get("BGAPI_TOKEN")
+    headers = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    r = _get(f"{BGAPI_BASE}/{slug}", headers=headers)
+    if r is None:
+        return None
+    try:
+        data = r.json()
+        if not isinstance(data, list):
+            return None
+        out = []
+        for row in data:
+            v = row.get(value_key)
+            if v is not None:
+                try:
+                    out.append((row.get("d", ""), float(v)))
+                except (TypeError, ValueError):
+                    pass
+        return out or None
+    except Exception as e:
+        print(f"  [warn] BG {slug} series parse: {e}")
+        return None
+
+
+def _lth_sopr_series():
+    """LTH-SOPR 完整序列，带缓存，供下面两个指标共用。"""
+    if _LTH_CACHE["series"] is None:
+        _LTH_CACHE["series"] = _bg_series("lth-sopr", "lthSopr")
+    return _LTH_CACHE["series"]
+
+
+def bg_lth_sopr():
+    """
+    LTH-SOPR 7日中位数。低于 1 = 长期持有者在亏损割肉。
+    用中位数而非单日值：原始序列有极端离群值，单日读数没有意义。
+    """
+    s = _lth_sopr_series()
+    if not s or len(s) < 7:
+        return None
+    vals = sorted(v for _, v in s[-7:])
+    return vals[len(vals) // 2]
+
+
+def bg_lth_capitulation():
+    """
+    投降持续度：过去 90 天中 LTH-SOPR < 1 的天数占比（0-100）。
+    量化「投降持续了多久」而非「今天亏没亏」。
+    参考读数：2022 年 11 月见底前 90 天为 92.2%。
+    """
+    s = _lth_sopr_series()
+    if not s or len(s) < 90:
+        return None
+    window = [v for _, v in s[-90:]]
+    return sum(1 for v in window if v < 1.0) / len(window) * 100.0
+
+
 def _bg_get(slug, value_key=None):
     """
     拉取 BGeometrics 某指标最新值。
@@ -520,4 +587,6 @@ FETCHERS = {
     "bg_funding_rate": bg_funding_rate,
     "bg_fear_greed": bg_fear_greed,
     "bg_reserve_risk": bg_reserve_risk,
+    "bg_lth_sopr": bg_lth_sopr,
+    "bg_lth_capitulation": bg_lth_capitulation,
 }

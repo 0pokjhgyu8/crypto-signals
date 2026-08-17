@@ -78,21 +78,21 @@ def progress_down(value, neutral_high, top_threshold):
 INDICATORS = [
     # ---------- ① 价格趋势 ----------
     {
-        "key": "mayer",
+        "key": "mayer", "weight": "中",
         "notion_name": "Mayer Multiple",
         "source": "mayer_multiple",
         "progress": ("progress_up", 0.8, 2.4),   # 中性下沿0.8，顶部2.4
         "enabled": True,
     },
     {
-        "key": "pi_cycle",
+        "key": "pi_cycle", "weight": "中",
         "notion_name": "Pi Cycle Top",
         "source": "pi_cycle",
         "progress": ("progress_up", 0.0, 1.0),    # 比值 111DMA/(2*350DMA)，>=1 触顶
         "enabled": True,
     },
     {
-        "key": "ma200w",
+        "key": "ma200w", "weight": "中",
         "notion_name": "200周均线偏离",
         "source": "ma200w_mult",
         "progress": ("progress_up", 1.0, 5.0),     # 价格/200周线，参考彩虹顶约5x
@@ -104,20 +104,32 @@ INDICATORS = [
     # CapMrktCurUSD/CapRealUSD 返回 403、IssuanceUSD 返回 400（社区版已不开放
     # 这些字段，fetch_signals.py 里「已验证社区版可用」的注释是过时的），故退回 BG。
     # 恐惧贪婪与 Funding Rate 已迁到免费无限额的源，BG 用量 6 -> 4，配额够用。
-    {"key": "mvrv", "notion_name": "MVRV Z-score", "source": "bg_mvrv_zscore",
+    {"key": "mvrv", "weight": "高", "notion_name": "MVRV Z-score", "source": "bg_mvrv_zscore",
      "progress": ("progress_up", 0.0, 7.0), "enabled": True},
-    {"key": "nupl", "notion_name": "NUPL 净未实现盈亏", "source": "bg_nupl",
+    {"key": "nupl", "weight": "高", "notion_name": "NUPL 净未实现盈亏", "source": "bg_nupl",
      "progress": ("progress_up", 0.0, 0.75), "enabled": True},
-    {"key": "puell", "notion_name": "Puell Multiple", "source": "bg_puell",
+    {"key": "puell", "weight": "中", "notion_name": "Puell Multiple", "source": "bg_puell",
      "progress": ("progress_up", 0.5, 4.0), "enabled": True},
     # SOPR：BGeometrics 官方直出，自算不可行的问题已解决
     # 进度区间 0.97(熊底投降)→1.04(牛顶获利了结)，当前1.001约46%(中性)
-    {"key": "sopr", "notion_name": "SOPR", "source": "bg_sopr",
+    {"key": "sopr", "weight": "中", "notion_name": "SOPR", "source": "bg_sopr",
      "progress": ("progress_up", 0.97, 1.04), "enabled": True},
+    # LTH-SOPR：长期持有者(>155天)卖出时的盈亏比，取7日中位数——
+    # 原始序列有 29.3、24.5 这类极端值(老币大额移动)，单日读数无意义。
+    # 低于1 = 老手亏损割肉。2022年11月大底前90天中位数 0.574，牛市常在 1.5-3.0。
+    # 权重给「高」而非按供应占比推算：LTH 虽占75%供应但极少卖出，
+    # 一旦跌破1，信息量远大于常年贴着1波动的 STH-SOPR。
+    {"key": "lth_sopr", "weight": "高", "notion_name": "LTH-SOPR 长期持有者盈亏",
+     "source": "bg_lth_sopr", "progress": ("progress_up", 0.55, 2.5), "enabled": True},
+    # 投降持续度：过去90天中 LTH-SOPR<1 的天数占比。量化「投降持续了多久」
+    # 而非「今天亏没亏」，自动过滤单日噪声。反向指标：占比越高越冷。
+    # 参考：2022年11月见底前90天为 92.2%，牛市期间接近 0%。
+    {"key": "lth_capitulation", "weight": "高", "notion_name": "投降持续度",
+     "source": "bg_lth_capitulation", "progress": ("progress_down", 92.0, 0.0), "enabled": True},
 
     # ---------- ③ 资金流动性 ----------
     {
-        "key": "ffr",
+        "key": "ffr", "weight": "高",
         "notion_name": "联邦基金利率 FFR",
         "source": "fred_ffr",
         # FFR 是宏观锚，方向特殊：加息(高)=利空(偏顶/热)，降息(低)=利多(偏冷/底)
@@ -126,7 +138,7 @@ INDICATORS = [
         "enabled": True,
     },
     {
-        "key": "real_rate_10y",
+        "key": "real_rate_10y", "weight": "高",
         "notion_name": "美国实际利率 10Y",
         "source": "fred_real_rate_10y",
         # 实际利率越高＝真实资金成本越贵＝对 BTC 越不利（偏顶/偏热端），故 progress_up。
@@ -139,7 +151,7 @@ INDICATORS = [
         "enabled": True,
     },
     {
-        "key": "fear_greed",
+        "key": "fear_greed", "weight": "中",
         "notion_name": "恐惧贪婪指数",
         # Alternative.me 免费无限额，回到设计文档的原始选择
         "source": "fear_greed",
@@ -147,7 +159,7 @@ INDICATORS = [
         "enabled": True,
     },
     {
-        "key": "stablecoin",
+        "key": "stablecoin", "weight": "中",
         "notion_name": "稳定币供应",
         "source": "stablecoin_mcap",
         # 返回值=当前供应相对90日均值的偏离%（双向）
@@ -156,7 +168,7 @@ INDICATORS = [
         "enabled": True,
     },
     {
-        "key": "funding",
+        "key": "funding", "weight": "中",
         "notion_name": "Funding Rate",
         # OKX 公开端点，无配额压力，回到设计文档的原始选择
         "source": "funding_rate",
@@ -164,7 +176,7 @@ INDICATORS = [
         "enabled": True,
     },
     {
-        "key": "coinbase_premium",
+        "key": "coinbase_premium", "weight": "低",
         "notion_name": "Coinbase Premium",
         "source": "coinbase_premium",
         # 溢价是双向情绪，归一化较弱；先关，避免误导
@@ -172,7 +184,7 @@ INDICATORS = [
         "enabled": False,
     },
     {
-        "key": "etf_flow",
+        "key": "etf_flow", "weight": "低",
         "notion_name": "ETF 净流",
         "source": None,        # SoSoValue 无稳定公开API，路线A手填
         "progress": ("progress_up", 0.0, 1.0),
