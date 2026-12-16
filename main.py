@@ -217,12 +217,20 @@ def main():
     if orphans:
         print(f"\n  [warn] Notion 有行但 config 无条目（永不自动更新）: {'、'.join(orphans)}")
 
+    # 正式快照是同一纽约日完整的可比三层评分，不把未测量当作零。
+    # 信号库中已通过采集和写回的行保留；不完整时不占用当天快照日期。
     missing = [i["notion_name"] for i in config.INDICATORS
-               if i.get("enabled") and i["key"] not in collected]
+               if i.get("enabled") and (
+                   i["key"] not in collected
+                   or collected[i["key"]][1] is None
+                   or not math.isfinite(collected[i["key"]][1]))]
     notes = f"本次成功写入 {ok} / {sum(bool(i.get('enabled')) for i in config.INDICATORS)} 个自动指标；"
-    notes += "未写入: " + "、".join(missing) if missing else "全部自动指标成功"
+    notes += "未写入或无法评分: " + "、".join(missing) if missing else "全部自动指标成功"
     notes += "；源观测日期: " + "、".join(f"{key}: {value}" for key, value in SOURCE_OBSERVATIONS.items())
-    snap_ok, snap_msg = snapshot.write_snapshot(collected, note=notes, today=today)
+    if missing:
+        snap_ok, snap_msg = False, "自动指标不完整，保留已成功写回的信号；不创建正式快照、不计算可比总分"
+    else:
+        snap_ok, snap_msg = snapshot.write_snapshot(collected, note=notes, today=today)
     print(f"\n  [snapshot] {'写入成功' if snap_ok else '跳过/失败'}: {snap_msg}")
 
     print("\n[3/3] 完成")
@@ -233,11 +241,11 @@ def main():
     if ok == 0:
         print("[fatal] 无任何指标写回成功，判定为系统性故障")
         sys.exit(1)
+    if missing:
+        print("[error] 自动指标不完整，未创建正式快照：" + "、".join(missing))
+        sys.exit(1)
     if not snap_ok:
         print("[fatal] 未新增当天快照，不能判定本次双表均写入成功")
-        sys.exit(1)
-    if missing:
-        print("[error] 部分自动指标未更新；仅本次成功读数入快照")
         sys.exit(1)
 
 
