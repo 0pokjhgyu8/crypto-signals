@@ -153,13 +153,11 @@ def compute_progress(ind, value):
 
 
 def main():
+    if not snapshot.target_is_expected():
+        print("[fatal] NOTION_SNAPSHOT_DS 未配置或不是正式快照库；未执行写入")
+        sys.exit(1)
     if not NOTION_TOKEN:
         print("[fatal] NOTION_TOKEN 未设置")
-        sys.exit(1)
-    target_ok, target_msg = snapshot.resolve_snapshot_target()
-    print(f"[snapshot target] {target_msg}")
-    if not target_ok:
-        print("[fatal] 正式快照目标未确认；未执行写入")
         sys.exit(1)
 
     print("=" * 50)

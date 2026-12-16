@@ -17,9 +17,8 @@ import requests
 NOTION_API = "https://api.notion.com/v1"
 NOTION_VERSION = "2025-09-03"
 
-# 可选快照 data source 配置：缺失时按快照库名检索并校验固定 ID；错误配置绝不回退。
+# 快照库的 data_source id，存 GitHub Secret；缺失或错误则拒绝写入。
 SNAPSHOT_DS = os.environ.get("NOTION_SNAPSHOT_DS", "")
-SNAPSHOT_DATABASE = ""
 
 # config 的 key -> 快照库的列名。没列在这里的指标不进快照。
 KEY_TO_COL = {
@@ -52,86 +51,22 @@ LAYER_OF = {
 WEIGHT_NUM = {"高": 3, "中": 2, "低": 1}
 
 
-def target_is_expected(target=None):
+def target_is_expected():
     # 仅允许写入现有正式快照库，不在公开代码中新增明文 Notion ID。
     try:
-        normalized = str(uuid.UUID(SNAPSHOT_DS if target is None else target))
+        normalized = str(uuid.UUID(SNAPSHOT_DS))
     except (ValueError, AttributeError):
         return False
     return hashlib.sha256(normalized.encode()).hexdigest() == "d3a760fa7fdf55e0347dfdc54b05d912b72c2273ffb4cc65d28e8c99cb50f110"
 
 
 
-def database_is_expected(target):
-    try:
-        normalized = str(uuid.UUID(target))
-    except (ValueError, AttributeError, TypeError):
-        return False
-    return hashlib.sha256(normalized.encode()).hexdigest() == "7e0359d6d3ddc4d6f457f804f105b55991ee407f233e347bc0134e7c4a373c53"
-
-
-def _headers(version=NOTION_VERSION):
+def _headers():
     return {
         "Authorization": f"Bearer {os.environ.get('NOTION_TOKEN', '')}",
-        "Notion-Version": version,
+        "Notion-Version": NOTION_VERSION,
         "Content-Type": "application/json",
     }
-
-
-def resolve_snapshot_target():
-    """Find only the pinned snapshot target; explicit bad config fails closed.
-
-    Prefer current data source search. Older, single-source database connections
-    may require legacy title search; accept only the pinned database ID in that case.
-    """
-    global SNAPSHOT_DS, SNAPSHOT_DATABASE
-    if SNAPSHOT_DS:
-        if not target_is_expected():
-            return False, "NOTION_SNAPSHOT_DS 不是正式快照数据源"
-        return True, "已配置，目标校验通过"
-
-    for version, kind, match in (
-        (NOTION_VERSION, "data_source", target_is_expected),
-        ("2022-06-28", "database", database_is_expected),
-    ):
-        try:
-            cursor = None
-            matches = set()
-            while True:
-                payload = {
-                    "query": "BTC 信号每日快照",
-                    "filter": {"value": kind, "type": "object"},
-                    "page_size": 100,
-                }
-                if cursor:
-                    payload["start_cursor"] = cursor
-                r = requests.post(f"{NOTION_API}/search", headers=_headers(version),
-                                  json=payload, timeout=20)
-                print(f"[snapshot discovery] {kind} search HTTP {r.status_code}")
-                if r.status_code in (401, 403, 429):
-                    return False, f"Notion 快照搜索 HTTP {r.status_code}"
-                if r.status_code != 200:
-                    matches.clear()
-                    break
-                result = r.json()
-                for obj in result.get("results", []):
-                    candidate = obj.get("id")
-                    if obj.get("object") == kind and candidate and match(candidate):
-                        matches.add(str(uuid.UUID(candidate)))
-                if not result.get("has_more"):
-                    break
-                cursor = result.get("next_cursor")
-                if not cursor:
-                    return False, "Notion 搜索分页不完整"
-            if len(matches) == 1:
-                if kind == "data_source":
-                    SNAPSHOT_DS = matches.pop()
-                    return True, "现代 API 快照固定数据源校验通过"
-                SNAPSHOT_DATABASE = matches.pop()
-                return True, "旧版 API 快照固定数据库校验通过"
-        except Exception as e:
-            return False, f"读取快照目标失败: {type(e).__name__}"
-    return False, "未找到正式快照目标；检查集成授权或配置 NOTION_SNAPSHOT_DS"
 
 
 def _tier(progress):
@@ -162,15 +97,7 @@ def write_snapshot(collected, btc_price=None, note="", today=None):
 
     返回 (成功?, 说明)。任何异常都吞掉转成 False，不让主流程崩。
     """
-    if target_is_expected():
-        version = NOTION_VERSION
-        query_path = f"data_sources/{SNAPSHOT_DS}/query"
-        parent = {"type": "data_source_id", "data_source_id": SNAPSHOT_DS}
-    elif not SNAPSHOT_DS and database_is_expected(SNAPSHOT_DATABASE):
-        version = "2022-06-28"
-        query_path = f"databases/{SNAPSHOT_DATABASE}/query"
-        parent = {"database_id": SNAPSHOT_DATABASE}
-    else:
+    if not target_is_expected():
         return False, "快照目标未配置或不匹配正式快照库"
     if not collected:
         return False, "无数据可写"
@@ -233,8 +160,8 @@ def write_snapshot(collected, btc_price=None, note="", today=None):
     try:
         # 先核对当天是否已有记录；绝不覆盖旧快照或重复追加。
         q = requests.post(
-            f"{NOTION_API}/{query_path}",
-            headers=_headers(version),
+            f"{NOTION_API}/data_sources/{SNAPSHOT_DS}/query",
+            headers=_headers(),
             json={"filter": {"property": "记录日", "date": {"equals": today}}, "page_size": 1},
             timeout=20,
         )
@@ -244,9 +171,9 @@ def write_snapshot(collected, btc_price=None, note="", today=None):
             return False, "当天已存在快照，未覆盖或重复追加"
         r = requests.post(
             f"{NOTION_API}/pages",
-            headers=_headers(version),
+            headers=_headers(),
             json={
-                "parent": parent,
+                "parent": {"type": "data_source_id", "data_source_id": SNAPSHOT_DS},
                 "properties": props,
             },
             timeout=20,
