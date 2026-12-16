@@ -4,18 +4,20 @@
 信号库是「当前状态」，每天覆盖写；本模块是「历史流水」，每天追加一行。
 两者互补：前者回答"现在冷不冷"，后者回答"什么时候开始冷的、冷了多久"。
 
-只在 main.py 采集循环跑完后调一次，失败不影响主流程（快照是增值功能，
-不能因为它挂了就让整个 Action 变红）。
+只在 main.py 采集循环跑完后调一次；未新增快照会在主流程报告失败。
 """
 
 import os
+import hashlib
+import uuid
 import datetime
+from zoneinfo import ZoneInfo
 import requests
 
 NOTION_API = "https://api.notion.com/v1"
-NOTION_VERSION = "2022-06-28"
+NOTION_VERSION = "2025-09-03"
 
-# 快照库的 data_source id，存 GitHub Secret；没配就静默跳过，不报错
+# 快照库的 data_source id，存 GitHub Secret；缺失或错误则拒绝写入。
 SNAPSHOT_DS = os.environ.get("NOTION_SNAPSHOT_DS", "")
 
 # config 的 key -> 快照库的列名。没列在这里的指标不进快照。
@@ -49,6 +51,16 @@ LAYER_OF = {
 WEIGHT_NUM = {"高": 3, "中": 2, "低": 1}
 
 
+def target_is_expected():
+    # 仅允许写入现有正式快照库，不在公开代码中新增明文 Notion ID。
+    try:
+        normalized = str(uuid.UUID(SNAPSHOT_DS))
+    except (ValueError, AttributeError):
+        return False
+    return hashlib.sha256(normalized.encode()).hexdigest() == "d3a760fa7fdf55e0347dfdc54b05d912b72c2273ffb4cc65d28e8c99cb50f110"
+
+
+
 def _headers():
     return {
         "Authorization": f"Bearer {os.environ.get('NOTION_TOKEN', '')}",
@@ -72,7 +84,11 @@ def _tier(progress):
     return -2
 
 
-def write_snapshot(collected, btc_price=None):
+def record_day():
+    return datetime.datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+
+
+def write_snapshot(collected, btc_price=None, note="", today=None):
     """
     collected: {config_key: (value, progress, weight_str)}
                weight_str 是 config 里的权重（"高"/"中"/"低"），
@@ -81,16 +97,18 @@ def write_snapshot(collected, btc_price=None):
 
     返回 (成功?, 说明)。任何异常都吞掉转成 False，不让主流程崩。
     """
-    if not SNAPSHOT_DS:
-        return False, "未配置 NOTION_SNAPSHOT_DS，跳过快照"
+    if not target_is_expected():
+        return False, "快照目标未配置或不匹配正式快照库"
     if not collected:
         return False, "无数据可写"
 
-    today = datetime.date.today().isoformat()
+    today = today or record_day()
     props = {
         "日期": {"title": [{"text": {"content": today}}]},
         "记录日": {"date": {"start": today}},
     }
+    if note:
+        props["备注"] = {"rich_text": [{"text": {"content": note[:1900]}}]}
     if btc_price is not None:
         props["BTC价格"] = {"number": round(float(btc_price), 2)}
 
@@ -140,6 +158,17 @@ def write_snapshot(collected, btc_price=None):
         props["偏冷度"] = {"number": pct if total <= 0 else -pct}
 
     try:
+        # 先核对当天是否已有记录；绝不覆盖旧快照或重复追加。
+        q = requests.post(
+            f"{NOTION_API}/data_sources/{SNAPSHOT_DS}/query",
+            headers=_headers(),
+            json={"filter": {"property": "记录日", "date": {"equals": today}}, "page_size": 1},
+            timeout=20,
+        )
+        if q.status_code != 200:
+            return False, f"快照查询 HTTP {q.status_code}"
+        if q.json().get("results"):
+            return False, "当天已存在快照，未覆盖或重复追加"
         r = requests.post(
             f"{NOTION_API}/pages",
             headers=_headers(),
@@ -150,7 +179,8 @@ def write_snapshot(collected, btc_price=None):
             timeout=20,
         )
         if r.status_code == 200:
-            return True, f"总分 {total}/±{max_abs}"
+            return True, f"日期 {today} | 指标 {len(collected)} | 总分 {total}/±{max_abs}"
         return False, f"HTTP {r.status_code}: {r.text[:200]}"
     except Exception as e:
         return False, f"{type(e).__name__}: {e}"
+

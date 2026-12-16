@@ -17,7 +17,37 @@ BTC 三层共振信号库 - 数据采集层
 
 import os
 import time
+import datetime as dt
+import math
 import requests
+
+# 这些是采集有效性检查，不属于牛熊阈值或权重。
+# 日频数据允许正常的 1-2 天统计时滞；显式 delayed 一律不写。
+# FRED 月频和工作日序列需按各自发布周期识别。
+SOURCE_OBSERVATIONS = {}
+
+
+def _date_of(value):
+    try:
+        if isinstance(value, (int, float)) or str(value).isdigit():
+            seconds = float(value)
+            if seconds > 1e11:
+                seconds /= 1000
+            return dt.datetime.fromtimestamp(seconds, dt.timezone.utc).date()
+        return dt.date.fromisoformat(str(value)[:10])
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+
+
+def _fresh(source, value, max_age=2, future_days=0, delayed=False):
+    observed = _date_of(value)
+    today = dt.datetime.now(dt.timezone.utc).date()
+    age = (today - observed).days if observed else None
+    ok = (not delayed and age is not None and -future_days <= age <= max_age)
+    SOURCE_OBSERVATIONS[source] = f"{observed} ({'OK' if ok else 'REJECT'})"
+    print(f"  [source] {source}: date={observed} age_days={age} delayed={bool(delayed)} {'OK' if ok else 'REJECT'}")
+    return ok
+
 
 TIMEOUT = 15
 HEADERS = {"User-Agent": "btc-signals-bot/1.0"}
@@ -39,7 +69,7 @@ def _get(url, params=None, headers=None, retries=2):
             if r.status_code in (401, 403, 429):
                 return None
         except Exception as e:
-            print(f"  [warn] {url} -> {e}")
+            print(f"  [warn] {url} -> {type(e).__name__}")
         time.sleep(1.5 * (attempt + 1))
     return None
 
@@ -101,7 +131,14 @@ def _btc_daily_prices(days=1460):
     if not by_time:
         print("  [warn] Coinbase candles: 无有效数据")
         return None
-    prices = [by_time[t] for t in sorted(by_time)]
+    timestamps = sorted(by_time)
+    if not _fresh("Coinbase BTC daily", timestamps[-1], max_age=1):
+        return None
+    # 不用缺日的 K 线序列计算日均线。
+    if any(b - a != granularity for a, b in zip(timestamps, timestamps[1:])):
+        print("  [warn] Coinbase daily candles contain gaps")
+        return None
+    prices = [by_time[t] for t in timestamps]
     _PRICE_CACHE["daily"] = prices
     return prices
 
@@ -131,7 +168,10 @@ def fred_ffr():
     if r is None:
         return None
     try:
-        return float(r.json()["observations"][0]["value"])
+        obs = r.json()["observations"][0]
+        if not _fresh("FRED FEDFUNDS (monthly)", obs.get("date"), max_age=62):
+            return None
+        return float(obs["value"])
     except Exception as e:
         print(f"  [warn] FFR parse: {e}")
         return None
@@ -159,6 +199,8 @@ def fred_real_rate_10y():
         for obs in r.json()["observations"]:
             v = obs.get("value")
             if v not in (".", "", None):
+                if not _fresh("FRED DFII10 (business days)", obs.get("date"), max_age=7):
+                    return None
                 return float(v)
         print("  [warn] DFII10 最近10条均无有效值")
         return None
@@ -173,7 +215,10 @@ def fear_greed():
     if r is None:
         return None
     try:
-        return float(r.json()["data"][0]["value"])
+        row = r.json()["data"][0]
+        if not _fresh("Alternative.me F&G", row.get("timestamp"), max_age=1):
+            return None
+        return float(row["value"])
     except Exception as e:
         print(f"  [warn] F&G parse: {e}")
         return None
@@ -228,7 +273,11 @@ def funding_rate():
     )
     if r is not None:
         try:
-            return float(r.json()["data"][0]["fundingRate"]) * 100.0
+            row = r.json()["data"][0]
+            # 当前预估费率按原口径；fundingTime 可能是下一个结算时刻。
+            if not _fresh("OKX funding", row.get("ts") or row.get("fundingTime"), max_age=1, future_days=1):
+                return None
+            return float(row["fundingRate"]) * 100.0
         except Exception as e:
             print(f"  [warn] OKX funding parse: {e}")
     return None
@@ -255,8 +304,8 @@ def stablecoin_mcap():
         if not isinstance(data, list) or len(data) < 90:
             print("  [warn] stablecoin: 历史数据不足90天")
             return None
-        # 提取每日总市值序列（字段名兜底）
-        series = []
+        # 取原口径下最近 90 个连续日的观测。
+        by_date = {}
         for row in data:
             v = row.get("totalCirculatingUSD")
             if isinstance(v, dict):
@@ -265,11 +314,18 @@ def stablecoin_mcap():
                 val = v
             if val is not None:
                 try:
-                    series.append(float(val))
+                    day = _date_of(row.get("date"))
+                    if day:
+                        by_date[day] = float(val)
                 except (ValueError, TypeError):
                     pass
-        if len(series) < 90:
+        dates = sorted(by_date)[-90:]
+        if len(dates) < 90 or not _fresh("DefiLlama stablecoin", dates[-1]):
             return None
+        if any((b-a).days != 1 for a, b in zip(dates, dates[1:])):
+            print("  [warn] stablecoin series contains gaps")
+            return None
+        series = [by_date[d] for d in dates]
         current = series[-1]
         ma90 = sum(series[-90:]) / 90
         if ma90 == 0:
@@ -405,7 +461,7 @@ BGAPI_BASE = "https://api.bgeometrics.com/v1"
 
 # LTH-SOPR 系列缓存：端点一次返回全部历史，两个指标共用一次请求。
 # BGeometrics 免费档 8 次/小时，能省一次是一次。
-_LTH_CACHE = {"series": None}
+_LTH_CACHE = {"series": None, "attempted": False}
 
 
 def _bg_series(slug, value_key):
@@ -424,15 +480,21 @@ def _bg_series(slug, value_key):
         data = r.json()
         if not isinstance(data, list):
             return None
-        out = []
+        by_date = {}
         for row in data:
+            date = _date_of(row.get("d"))
             v = row.get(value_key)
-            if v is not None:
+            if date and v is not None and not row.get("delayed"):
                 try:
-                    out.append((row.get("d", ""), float(v)))
+                    v = float(v)
+                    if math.isfinite(v):
+                        by_date[date] = v
                 except (TypeError, ValueError):
                     pass
-        return out or None
+        dates = sorted(by_date)
+        if not dates or not _fresh(f"BG {slug}", dates[-1]):
+            return None
+        return [(d.isoformat(), by_date[d]) for d in dates]
     except Exception as e:
         print(f"  [warn] BG {slug} series parse: {e}")
         return None
@@ -440,7 +502,8 @@ def _bg_series(slug, value_key):
 
 def _lth_sopr_series():
     """LTH-SOPR 完整序列，带缓存，供下面两个指标共用。"""
-    if _LTH_CACHE["series"] is None:
+    if not _LTH_CACHE["attempted"]:
+        _LTH_CACHE["attempted"] = True
         _LTH_CACHE["series"] = _bg_series("lth-sopr", "lthSopr")
     return _LTH_CACHE["series"]
 
@@ -452,6 +515,8 @@ def bg_lth_sopr():
     """
     s = _lth_sopr_series()
     if not s or len(s) < 7:
+        return None
+    if (_date_of(s[-1][0]) - _date_of(s[-7][0])).days != 6:
         return None
     vals = sorted(v for _, v in s[-7:])
     return vals[len(vals) // 2]
@@ -465,6 +530,8 @@ def bg_lth_capitulation():
     """
     s = _lth_sopr_series()
     if not s or len(s) < 90:
+        return None
+    if (_date_of(s[-1][0]) - _date_of(s[-90][0])).days != 89:
         return None
     window = [v for _, v in s[-90:]]
     return sum(1 for v in window if v < 1.0) / len(window) * 100.0
@@ -485,20 +552,26 @@ def _bg_get(slug, value_key=None):
         return None
     try:
         data = r.json()
-        # BG 返回可能是单对象或列表，统一取最后一条
+        # 不能把无日期、付费延迟或元数据当成今日指标。
         if isinstance(data, list):
-            if not data:
+            dated = [row for row in data if isinstance(row, dict) and _date_of(row.get("d"))]
+            if not dated:
                 return None
-            obj = data[-1]
+            obj = max(dated, key=lambda row: _date_of(row["d"]))
         else:
             obj = data
+        if not isinstance(obj, dict) or not _fresh(
+            f"BG {slug}", obj.get("d"),
+            delayed=obj.get("delayed", False),
+        ):
+            return None
         key = value_key or slug
-        # 优先精确键，回退到对象里第一个非元数据字段
-        if key in obj:
-            return float(obj[key])
-        for k, v in obj.items():
-            if k not in ("d", "unixTs") and isinstance(v, (int, float)):
-                return float(v)
+        # 保留既有数据源及已知驼峰字段；不再猜测第一个数字。
+        camel = key.split("-")[0] + "".join(part.capitalize() for part in key.split("-")[1:])
+        for field in (key, camel, "mvrvZScore" if slug == "mvrv-zscore" else key):
+            if field in obj and not isinstance(obj[field], bool):
+                return float(obj[field])
+        print(f"  [warn] BG {slug}: expected field missing; keys={list(obj)}")
         return None
     except Exception as e:
         print(f"  [warn] BG {slug} parse: {e}")
@@ -590,3 +663,4 @@ FETCHERS = {
     "bg_lth_sopr": bg_lth_sopr,
     "bg_lth_capitulation": bg_lth_capitulation,
 }
+

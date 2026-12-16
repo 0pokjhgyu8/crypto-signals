@@ -21,11 +21,12 @@ BTC 三层共振信号库 - 主程序
 import os
 import sys
 import datetime
+import math
 import requests
 
 import config
 import snapshot
-from fetch_signals import FETCHERS
+from fetch_signals import FETCHERS, SOURCE_OBSERVATIONS
 
 NOTION_TOKEN = os.environ.get("NOTION_TOKEN")
 NOTION_API = "https://api.notion.com/v1"
@@ -85,7 +86,7 @@ def query_rows():
     # ① 标准 database 端点
     url1 = f"{NOTION_API}/databases/{config.NOTION_DATABASE_ID}/query"
     mapping, err = _paginate_query(url1)
-    if mapping:
+    if mapping and not err:
         return mapping
     if err:
         print(f"[warn] databases/query 失败({err})，回退 data_sources 端点 ...")
@@ -95,7 +96,7 @@ def query_rows():
     # ② data source 端点（新版，需 2025-09-03 版本）
     url2 = f"{NOTION_API}/data_sources/{config.NOTION_DATA_SOURCE_ID}/query"
     mapping2, err2 = _paginate_query(url2, api_version="2025-09-03")
-    if mapping2:
+    if mapping2 and not err2:
         return mapping2
 
     # ③ 都失败
@@ -105,12 +106,12 @@ def query_rows():
     print("  1) 集成是否已在 Content access 授权该页面（含数据库的那一页）")
     print("  2) NOTION_DATABASE_ID / NOTION_DATA_SOURCE_ID 是否正确")
     print("  3) 标题列名是否仍为「指标」")
-    return mapping2 or mapping
+    return {}
 
 
-def update_row(page_id, value, progress):
+def update_row(page_id, value, progress, today=None):
     """写回单行的 当前值 / 当前进度 / 信号状态 / 最近更新"""
-    today = datetime.date.today().isoformat()
+    today = today or snapshot.record_day()
     props = {
         "当前值": {"rich_text": [{"text": {"content": _fmt_value(value)}}]},
         "最近更新": {"date": {"start": today}},
@@ -152,6 +153,9 @@ def compute_progress(ind, value):
 
 
 def main():
+    if not snapshot.target_is_expected():
+        print("[fatal] NOTION_SNAPSHOT_DS 未配置或不是正式快照库；未执行写入")
+        sys.exit(1)
     if not NOTION_TOKEN:
         print("[fatal] NOTION_TOKEN 未设置")
         sys.exit(1)
@@ -167,7 +171,8 @@ def main():
         print("[fatal] 未查到任何行，检查 token 权限或数据库ID")
         sys.exit(1)
 
-    print("\n[2/3] 采集 + 计算 + 写回 ...")
+    today = snapshot.record_day()
+    print(f"\n[2/3] 采集 + 计算 + 写回 ({today} New York) ...")
     ok, fail, skip = 0, 0, 0
     collected = {}          # 供快照用：{key: (value, progress, weight)}
     for ind in config.INDICATORS:
@@ -189,13 +194,13 @@ def main():
 
         print(f"  采集 {name} ...")
         value = fetcher()
-        if value is None:
-            print(f"  [fail] {name} 采集失败，跳过")
+        if value is None or not math.isfinite(value):
+            print(f"  [fail] {name} 采集失败、无效或延迟，跳过")
             fail += 1
             continue
 
         progress = compute_progress(ind, value)
-        success, err = update_row(rows[name], value, progress)
+        success, err = update_row(rows[name], value, progress, today)
         if success:
             prog_str = f"{progress:.1f}%" if progress is not None else "—"
             status_str = config.signal_status(progress) or "—"
@@ -212,22 +217,30 @@ def main():
     if orphans:
         print(f"\n  [warn] Notion 有行但 config 无条目（永不自动更新）: {'、'.join(orphans)}")
 
-    # 追加当天快照。失败不影响主流程——快照是增值功能，
-    # 不能因为它挂了就让整个 Action 变红。
-    snap_ok, snap_msg = snapshot.write_snapshot(collected)
+    missing = [i["notion_name"] for i in config.INDICATORS
+               if i.get("enabled") and i["key"] not in collected]
+    notes = f"本次成功写入 {ok} / {sum(bool(i.get('enabled')) for i in config.INDICATORS)} 个自动指标；"
+    notes += "未写入: " + "、".join(missing) if missing else "全部自动指标成功"
+    notes += "；源观测日期: " + "、".join(f"{key}: {value}" for key, value in SOURCE_OBSERVATIONS.items())
+    snap_ok, snap_msg = snapshot.write_snapshot(collected, note=notes, today=today)
     print(f"\n  [snapshot] {'写入成功' if snap_ok else '跳过/失败'}: {snap_msg}")
 
     print("\n[3/3] 完成")
     print(f"  成功 {ok} | 失败 {fail} | 跳过 {skip}")
     print("=" * 50)
 
-    # 个别源失败是预期内的（地域限制、限流），不因此标红；
-    # 但一条都没成功说明是系统性故障（token 失效、字段类型不匹配等），
-    # 必须让 Action 变红，否则会像之前那样连续多天静默坏掉。
-    if ok == 0 and fail > 0:
+    # 两表写入及完整性必须清楚报告，不以 Actions 绿灯冒充恢复。
+    if ok == 0:
         print("[fatal] 无任何指标写回成功，判定为系统性故障")
+        sys.exit(1)
+    if not snap_ok:
+        print("[fatal] 未新增当天快照，不能判定本次双表均写入成功")
+        sys.exit(1)
+    if missing:
+        print("[error] 部分自动指标未更新；仅本次成功读数入快照")
         sys.exit(1)
 
 
 if __name__ == "__main__":
     main()
+
