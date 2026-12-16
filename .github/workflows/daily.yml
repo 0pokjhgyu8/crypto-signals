@@ -6,6 +6,10 @@ on:
     - cron: "0 19 * * *"
     - cron: "0 20 * * *"
   workflow_dispatch:
+  # 本次修复的同一个日更工作流真实验收；跑完后移除此一次性触发条件。
+  push:
+    branches: [main]
+    paths: [snapshot.py]
 
 permissions:
   contents: read

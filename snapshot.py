@@ -17,7 +17,7 @@ import requests
 NOTION_API = "https://api.notion.com/v1"
 NOTION_VERSION = "2025-09-03"
 
-# 快照库的 data_source id，存 GitHub Secret；缺失或错误则拒绝写入。
+# 可选快照 data source 配置：缺失时从正式信号库的父页中定位；错误配置绝不回退。
 SNAPSHOT_DS = os.environ.get("NOTION_SNAPSHOT_DS", "")
 
 # config 的 key -> 快照库的列名。没列在这里的指标不进快照。
@@ -51,10 +51,10 @@ LAYER_OF = {
 WEIGHT_NUM = {"高": 3, "中": 2, "低": 1}
 
 
-def target_is_expected():
+def target_is_expected(target=None):
     # 仅允许写入现有正式快照库，不在公开代码中新增明文 Notion ID。
     try:
-        normalized = str(uuid.UUID(SNAPSHOT_DS))
+        normalized = str(uuid.UUID(SNAPSHOT_DS if target is None else target))
     except (ValueError, AttributeError):
         return False
     return hashlib.sha256(normalized.encode()).hexdigest() == "d3a760fa7fdf55e0347dfdc54b05d912b72c2273ffb4cc65d28e8c99cb50f110"
@@ -67,6 +67,63 @@ def _headers():
         "Notion-Version": NOTION_VERSION,
         "Content-Type": "application/json",
     }
+
+
+def resolve_snapshot_target(signal_database_id):
+    """Resolve only the existing official snapshot data source, without new credentials.
+    
+    An explicitly configured but incorrect ID fails closed. If absent, read the
+    known signal database, inspect its immediate parent page's child databases,
+    and accept only the data source whose UUID matches the existing pinned digest.
+    No page is created or changed by discovery.
+    """
+    global SNAPSHOT_DS
+    if SNAPSHOT_DS:
+        if not target_is_expected():
+            return False, "NOTION_SNAPSHOT_DS 不是正式快照数据源"
+        return True, "已配置，目标校验通过"
+
+    def get_json(path, params=None):
+        r = requests.get(f"{NOTION_API}/{path}", headers=_headers(),
+                         params=params, timeout=20)
+        if r.status_code != 200:
+            raise RuntimeError(f"Notion {path.split('/')[0]} read HTTP {r.status_code}")
+        return r.json()
+
+    try:
+        signal = get_json(f"databases/{signal_database_id}")
+        parent = signal.get("parent", {})
+        page_id = parent.get("page_id") if parent.get("type") == "page_id" else None
+        if not page_id:
+            return False, "正式信号库父页不可识别"
+        cursor = None
+        matches = []
+        while True:
+            params = {"page_size": 100}
+            if cursor:
+                params["start_cursor"] = cursor
+            blocks = get_json(f"blocks/{page_id}/children", params)
+            for block in blocks.get("results", []):
+                if block.get("type") != "child_database":
+                    continue
+                if block.get("child_database", {}).get("title") != "BTC 信号每日快照":
+                    continue
+                db = get_json(f"databases/{block['id']}")
+                for ds in db.get("data_sources", []):
+                    candidate = ds.get("id")
+                    if candidate and target_is_expected(candidate):
+                        matches.append(str(uuid.UUID(candidate)))
+            if not blocks.get("has_more"):
+                break
+            cursor = blocks.get("next_cursor")
+            if not cursor:
+                return False, "Notion 父页读取不完整"
+        if len(set(matches)) != 1:
+            return False, "正式每日快照数据源未找到；检查现有 Notion 集成对仪表盘及快照的访问授权"
+        SNAPSHOT_DS = matches[0]
+        return True, "从正式信号库父页定位到快照，固定目标校验通过"
+    except Exception as e:
+        return False, f"读取快照目标失败: {type(e).__name__}" + (f": {e}" if isinstance(e, RuntimeError) else "")
 
 
 def _tier(progress):
