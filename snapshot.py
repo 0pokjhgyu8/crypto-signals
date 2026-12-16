@@ -17,7 +17,7 @@ import requests
 NOTION_API = "https://api.notion.com/v1"
 NOTION_VERSION = "2025-09-03"
 
-# 可选快照 data source 配置：缺失时从正式信号库的父页中定位；错误配置绝不回退。
+# 可选快照 data source 配置：缺失时按快照库名检索并校验固定 ID；错误配置绝不回退。
 SNAPSHOT_DS = os.environ.get("NOTION_SNAPSHOT_DS", "")
 
 # config 的 key -> 快照库的列名。没列在这里的指标不进快照。
@@ -69,13 +69,12 @@ def _headers():
     }
 
 
-def resolve_snapshot_target(signal_database_id):
-    """Resolve only the existing official snapshot data source, without new credentials.
-    
-    An explicitly configured but incorrect ID fails closed. If absent, read the
-    known signal database, inspect its immediate parent page's child databases,
-    and accept only the data source whose UUID matches the existing pinned digest.
-    No page is created or changed by discovery.
+def resolve_snapshot_target():
+    """Resolve only the existing official snapshot data source.
+
+    An explicitly configured but incorrect ID fails closed. If absent, use
+    Notion's title-filtered data source search with the existing integration.
+    Accept only the UUID matching the previously pinned digest; no write occurs.
     """
     global SNAPSHOT_DS
     if SNAPSHOT_DS:
@@ -83,47 +82,37 @@ def resolve_snapshot_target(signal_database_id):
             return False, "NOTION_SNAPSHOT_DS 不是正式快照数据源"
         return True, "已配置，目标校验通过"
 
-    def get_json(path, params=None):
-        r = requests.get(f"{NOTION_API}/{path}", headers=_headers(),
-                         params=params, timeout=20)
-        if r.status_code != 200:
-            raise RuntimeError(f"Notion {path.split('/')[0]} read HTTP {r.status_code}")
-        return r.json()
-
     try:
-        signal = get_json(f"databases/{signal_database_id}")
-        parent = signal.get("parent", {})
-        page_id = parent.get("page_id") if parent.get("type") == "page_id" else None
-        if not page_id:
-            return False, "正式信号库父页不可识别"
         cursor = None
-        matches = []
+        matches = set()
         while True:
-            params = {"page_size": 100}
+            payload = {
+                "query": "BTC 信号每日快照",
+                "filter": {"value": "data_source", "type": "object"},
+                "page_size": 100,
+            }
             if cursor:
-                params["start_cursor"] = cursor
-            blocks = get_json(f"blocks/{page_id}/children", params)
-            for block in blocks.get("results", []):
-                if block.get("type") != "child_database":
-                    continue
-                if block.get("child_database", {}).get("title") != "BTC 信号每日快照":
-                    continue
-                db = get_json(f"databases/{block['id']}")
-                for ds in db.get("data_sources", []):
-                    candidate = ds.get("id")
-                    if candidate and target_is_expected(candidate):
-                        matches.append(str(uuid.UUID(candidate)))
-            if not blocks.get("has_more"):
+                payload["start_cursor"] = cursor
+            r = requests.post(f"{NOTION_API}/search", headers=_headers(),
+                              json=payload, timeout=20)
+            if r.status_code != 200:
+                return False, f"Notion 快照标题搜索 HTTP {r.status_code}"
+            result = r.json()
+            for ds in result.get("results", []):
+                candidate = ds.get("id")
+                if ds.get("object") == "data_source" and candidate and target_is_expected(candidate):
+                    matches.add(str(uuid.UUID(candidate)))
+            if not result.get("has_more"):
                 break
-            cursor = blocks.get("next_cursor")
+            cursor = result.get("next_cursor")
             if not cursor:
-                return False, "Notion 父页读取不完整"
-        if len(set(matches)) != 1:
-            return False, "正式每日快照数据源未找到；检查现有 Notion 集成对仪表盘及快照的访问授权"
-        SNAPSHOT_DS = matches[0]
-        return True, "从正式信号库父页定位到快照，固定目标校验通过"
+                return False, "Notion 搜索分页不完整"
+        if len(matches) != 1:
+            return False, "正式每日快照数据源未找到；检查现有集成对快照库的访问授权"
+        SNAPSHOT_DS = matches.pop()
+        return True, "通过快照库名称检索，固定数据源校验通过"
     except Exception as e:
-        return False, f"读取快照目标失败: {type(e).__name__}" + (f": {e}" if isinstance(e, RuntimeError) else "")
+        return False, f"读取快照目标失败: {type(e).__name__}"
 
 
 def _tier(progress):

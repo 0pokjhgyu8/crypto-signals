@@ -156,7 +156,7 @@ def main():
     if not NOTION_TOKEN:
         print("[fatal] NOTION_TOKEN 未设置")
         sys.exit(1)
-    target_ok, target_msg = snapshot.resolve_snapshot_target(config.NOTION_DATABASE_ID)
+    target_ok, target_msg = snapshot.resolve_snapshot_target()
     print(f"[snapshot target] {target_msg}")
     if not target_ok:
         print("[fatal] 正式快照目标未确认；未执行写入")
